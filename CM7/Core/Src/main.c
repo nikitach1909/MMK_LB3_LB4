@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <string.h>
 
 /* USER CODE END Includes */
 
@@ -47,6 +48,12 @@
 SD_HandleTypeDef hsd1;
 
 /* USER CODE BEGIN PV */
+uint8_t dst[512];
+volatile uint32_t sectorLba = 0;
+volatile HAL_StatusTypeDef readStatus = HAL_BUSY;
+volatile uint8_t writeSector = 0;
+volatile HAL_StatusTypeDef writeStatus = HAL_BUSY;
+volatile HAL_StatusTypeDef verifyStatus = HAL_BUSY;
 
 /* USER CODE END PV */
 
@@ -122,6 +129,36 @@ Error_Handler();
   MX_GPIO_Init();
   MX_SDMMC1_SD_Init();
   /* USER CODE BEGIN 2 */
+  readStatus = HAL_SD_ReadBlocks(&hsd1, dst, sectorLba, 1, 1000);
+
+  /* The debugger can edit dst and enable the write at this point. */
+  if (writeSector && readStatus == HAL_OK && sectorLba == 32768U &&
+      memcmp(&dst[192], "ELEC    TXT", 11U) == 0)
+  {
+    writeStatus = HAL_SD_WriteBlocks(&hsd1, dst, sectorLba, 1, 1000);
+    if (writeStatus == HAL_OK)
+    {
+      uint32_t start = HAL_GetTick();
+      while (HAL_SD_GetCardState(&hsd1) != HAL_SD_CARD_TRANSFER)
+      {
+        if (HAL_GetTick() - start >= 1000U)
+        {
+          writeStatus = HAL_TIMEOUT;
+          break;
+        }
+      }
+    }
+
+    if (writeStatus == HAL_OK)
+    {
+      static uint8_t readBack[512];
+      verifyStatus = HAL_SD_ReadBlocks(&hsd1, readBack, sectorLba, 1, 1000);
+      if (verifyStatus == HAL_OK && memcmp(dst, readBack, sizeof(dst)) != 0)
+      {
+        verifyStatus = HAL_ERROR;
+      }
+    }
+  }
 
   /* USER CODE END 2 */
 
@@ -210,7 +247,7 @@ static void MX_SDMMC1_SD_Init(void)
   hsd1.Init.ClockEdge = SDMMC_CLOCK_EDGE_RISING;
   hsd1.Init.ClockPowerSave = SDMMC_CLOCK_POWER_SAVE_DISABLE;
   hsd1.Init.BusWide = SDMMC_BUS_WIDE_4B;
-  hsd1.Init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_DISABLE;
+  hsd1.Init.HardwareFlowControl = SDMMC_HARDWARE_FLOW_CONTROL_ENABLE;
   hsd1.Init.ClockDiv = 2;
   if (HAL_SD_Init(&hsd1) != HAL_OK)
   {
