@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "fatfs.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -27,6 +28,18 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef struct
+{
+  uint32_t firstFatLba;
+  uint32_t rootLba;
+  uint32_t directoryOffset;
+  uint32_t cluster;
+  uint32_t fatEntryLba;
+  uint32_t fatEntryOffset;
+  uint32_t fatEntry;
+  uint32_t fileLba;
+  uint32_t fileSize;
+} RootFileInfo;
 
 /* USER CODE END PTD */
 
@@ -48,12 +61,24 @@
 SD_HandleTypeDef hsd1;
 
 /* USER CODE BEGIN PV */
+uint8_t filetext[12] = "I Love STM32";
+UINT testbyte;
+FRESULT result;
+volatile uint8_t runTask52;
+volatile HAL_StatusTypeDef testFileStatus = HAL_BUSY;
+RootFileInfo testFile;
+
 uint8_t dst[512];
 volatile uint32_t sectorLba = 0;
 volatile HAL_StatusTypeDef readStatus = HAL_BUSY;
 volatile uint8_t writeSector = 0;
 volatile HAL_StatusTypeDef writeStatus = HAL_BUSY;
 volatile HAL_StatusTypeDef verifyStatus = HAL_BUSY;
+volatile HAL_StatusTypeDef task39Status = HAL_BUSY;
+RootFileInfo secondFile;
+uint8_t rootSector[512];
+uint8_t fatSector[512];
+uint8_t fileSector[512];
 
 /* USER CODE END PV */
 
@@ -67,6 +92,155 @@ static void MX_SDMMC1_SD_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static uint16_t ReadLe16(const uint8_t *bytes)
+{
+  return (uint16_t)(bytes[0] | ((uint16_t)bytes[1] << 8));
+}
+
+static uint32_t ReadLe32(const uint8_t *bytes)
+{
+  return (uint32_t)ReadLe16(bytes) | ((uint32_t)ReadLe16(bytes + 2) << 16);
+}
+
+static HAL_StatusTypeDef ReadRootFile(const uint8_t *bootSector, const char *name,
+                                      RootFileInfo *file)
+{
+  uint32_t sectorsPerCluster = bootSector[13];
+  uint32_t reservedSectors = ReadLe16(bootSector + 14);
+  uint32_t fatCount = bootSector[16];
+  uint32_t totalSectors = ReadLe32(bootSector + 32);
+  uint32_t fatSize = ReadLe32(bootSector + 36);
+  uint32_t rootCluster = ReadLe32(bootSector + 44) & 0x0FFFFFFFU;
+
+  if (ReadLe16(bootSector + 510) != 0xAA55U ||
+      ReadLe16(bootSector + 11) != sizeof(dst) ||
+      ReadLe16(bootSector + 17) != 0U || ReadLe16(bootSector + 22) != 0U ||
+      sectorsPerCluster == 0U || fatCount == 0U || fatSize == 0U ||
+      reservedSectors == 0U || reservedSectors >= totalSectors ||
+      totalSectors > hsd1.SdCard.LogBlockNbr ||
+      fatSize > (totalSectors - reservedSectors) / fatCount)
+  {
+    return HAL_ERROR;
+  }
+
+  uint32_t firstDataLba = reservedSectors + fatCount * fatSize;
+  uint32_t clusterCount = (totalSectors - firstDataLba) / sectorsPerCluster;
+  if (rootCluster < 2U || rootCluster - 2U >= clusterCount)
+  {
+    return HAL_ERROR;
+  }
+
+  file->firstFatLba = reservedSectors;
+  file->rootLba = firstDataLba + (rootCluster - 2U) * sectorsPerCluster;
+  HAL_StatusTypeDef status = HAL_SD_ReadBlocks(&hsd1, rootSector, file->rootLba, 1, 1000);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+
+  for (uint32_t offset = 0; offset < sizeof(rootSector); offset += 32U)
+  {
+    const uint8_t *entry = &rootSector[offset];
+    if (entry[0] == 0U)
+    {
+      break;
+    }
+    if ((entry[11] & 0x18U) == 0U && memcmp(entry, name, 11U) == 0)
+    {
+      file->directoryOffset = offset;
+      file->cluster = ((uint32_t)(ReadLe16(entry + 20) & 0x0FFFU) << 16) |
+                      ReadLe16(entry + 26);
+      file->fileSize = ReadLe32(entry + 28);
+      break;
+    }
+  }
+
+  if (file->fileSize == 0U || file->cluster < 2U || file->cluster - 2U >= clusterCount)
+  {
+    return HAL_ERROR;
+  }
+
+  uint32_t fatOffset = file->cluster * 4U;
+  if (fatOffset / sizeof(fatSector) >= fatSize)
+  {
+    return HAL_ERROR;
+  }
+  file->fatEntryLba = file->firstFatLba + fatOffset / sizeof(fatSector);
+  file->fatEntryOffset = fatOffset % sizeof(fatSector);
+  status = HAL_SD_ReadBlocks(&hsd1, fatSector, file->firstFatLba, 1, 1000);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+
+  const uint8_t *entrySector = fatSector;
+  if (file->fatEntryLba != file->firstFatLba)
+  {
+    status = HAL_SD_ReadBlocks(&hsd1, fileSector, file->fatEntryLba, 1, 1000);
+    if (status != HAL_OK)
+    {
+      return status;
+    }
+    entrySector = fileSector;
+  }
+  file->fatEntry = ReadLe32(entrySector + file->fatEntryOffset) & 0x0FFFFFFFU;
+  file->fileLba = firstDataLba + (file->cluster - 2U) * sectorsPerCluster;
+  return HAL_SD_ReadBlocks(&hsd1, fileSector, file->fileLba, 1, 1000);
+}
+
+static FRESULT WriteTestFile(void)
+{
+  FRESULT status = f_mount(&SDFatFS, SDPath, 1);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  status = f_open(&SDFile, "/testfile.txt", FA_WRITE | FA_CREATE_ALWAYS);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  status = f_write(&SDFile, filetext, sizeof(filetext), &testbyte);
+  FRESULT closeStatus = f_close(&SDFile);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+  if (closeStatus == FR_OK && testbyte != sizeof(filetext))
+  {
+    return FR_DENIED;
+  }
+  return closeStatus;
+}
+
+static void WriteAndVerifySector(uint32_t lba)
+{
+  static uint8_t readBack[512];
+
+  writeStatus = HAL_SD_WriteBlocks(&hsd1, dst, lba, 1, 1000);
+  if (writeStatus != HAL_OK)
+  {
+    return;
+  }
+
+  uint32_t start = HAL_GetTick();
+  while (HAL_SD_GetCardState(&hsd1) != HAL_SD_CARD_TRANSFER)
+  {
+    if (HAL_GetTick() - start >= 1000U)
+    {
+      writeStatus = HAL_TIMEOUT;
+      return;
+    }
+  }
+
+  verifyStatus = HAL_SD_ReadBlocks(&hsd1, readBack, lba, 1, 1000);
+  if (verifyStatus == HAL_OK && memcmp(dst, readBack, sizeof(dst)) != 0)
+  {
+    verifyStatus = HAL_ERROR;
+  }
+}
 
 /* USER CODE END 0 */
 
@@ -128,35 +302,38 @@ Error_Handler();
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_SDMMC1_SD_Init();
+  MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
   readStatus = HAL_SD_ReadBlocks(&hsd1, dst, sectorLba, 1, 1000);
 
-  /* The debugger can edit dst and enable the write at this point. */
-  if (writeSector && readStatus == HAL_OK && sectorLba == 32768U &&
-      memcmp(&dst[192], "ELEC    TXT", 11U) == 0)
+  if (readStatus == HAL_OK && sectorLba == 0U)
   {
-    writeStatus = HAL_SD_WriteBlocks(&hsd1, dst, sectorLba, 1, 1000);
-    if (writeStatus == HAL_OK)
+    if (runTask52)
     {
-      uint32_t start = HAL_GetTick();
-      while (HAL_SD_GetCardState(&hsd1) != HAL_SD_CARD_TRANSFER)
+      result = WriteTestFile();
+      if (result == FR_OK)
       {
-        if (HAL_GetTick() - start >= 1000U)
-        {
-          writeStatus = HAL_TIMEOUT;
-          break;
-        }
+        testFileStatus = ReadRootFile(dst, "TESTFILETXT", &testFile);
       }
     }
-
-    if (writeStatus == HAL_OK)
+    else
     {
-      static uint8_t readBack[512];
-      verifyStatus = HAL_SD_ReadBlocks(&hsd1, readBack, sectorLba, 1, 1000);
-      if (verifyStatus == HAL_OK && memcmp(dst, readBack, sizeof(dst)) != 0)
-      {
-        verifyStatus = HAL_ERROR;
-      }
+      task39Status = ReadRootFile(dst, "SECOND  TXT", &secondFile);
+    }
+  }
+
+  /* Enable the write in the debugger after checking the sector. */
+  if (writeSector && readStatus == HAL_OK)
+  {
+    if (sectorLba == 32800U && memcmp(dst, "0123456789", 10U) == 0)
+    {
+      /* Task 41: replace the first ten bytes of elec.txt. */
+      memcpy(dst, "ABCDEFGHIJ", 10U);
+      WriteAndVerifySector(sectorLba);
+    }
+    else if (sectorLba == 32768U && memcmp(&dst[192], "ELEC    TXT", 11U) == 0)
+    {
+      WriteAndVerifySector(sectorLba);
     }
   }
 
