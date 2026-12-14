@@ -49,6 +49,13 @@ typedef struct
 #ifndef HSEM_ID_0
 #define HSEM_ID_0 (0U) /* HW semaphore 0*/
 #endif
+
+#define BMP_WIDTH 100U
+#define BMP_HEIGHT 100U
+#define BMP_HEADER_SIZE 54U
+#define BMP_ROW_SIZE (BMP_WIDTH * 3U)
+#define BMP_FILE_SIZE (BMP_HEADER_SIZE + BMP_ROW_SIZE * BMP_HEIGHT)
+#define BMP_BLOCK_SIZE 512U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -67,6 +74,14 @@ FRESULT result;
 volatile uint8_t runTask52;
 volatile HAL_StatusTypeDef testFileStatus = HAL_BUSY;
 RootFileInfo testFile;
+volatile uint8_t runTask53;
+char readText[64];
+UINT readBytes;
+volatile uint8_t runTask55;
+uint8_t bmpImage[BMP_FILE_SIZE];
+UINT bmpBytesRead;
+UINT bmpBytesWritten;
+UINT bmpBytesVerified;
 
 uint8_t dst[512];
 volatile uint32_t sectorLba = 0;
@@ -215,6 +230,130 @@ static FRESULT WriteTestFile(void)
   return closeStatus;
 }
 
+static FRESULT ReadTestText(void)
+{
+  FRESULT status = f_mount(&SDFatFS, SDPath, 1);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  status = f_open(&SDFile, "/FATFST~1.TXT", FA_READ);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  status = f_read(&SDFile, readText, sizeof(readText) - 1U, &readBytes);
+  readText[readBytes] = '\0';
+  FRESULT closeStatus = f_close(&SDFile);
+  return status == FR_OK ? closeStatus : status;
+}
+
+static FRESULT ReadBmp(uint8_t verify)
+{
+  FRESULT status = f_open(&SDFile, "/red.bmp", FA_READ);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  UINT *total = verify ? &bmpBytesVerified : &bmpBytesRead;
+  *total = 0;
+  if (f_size(&SDFile) != sizeof(bmpImage))
+  {
+    status = FR_INVALID_PARAMETER;
+  }
+
+  for (UINT offset = 0; status == FR_OK && offset < sizeof(bmpImage); offset += BMP_BLOCK_SIZE)
+  {
+    UINT count = sizeof(bmpImage) - offset;
+    if (count > BMP_BLOCK_SIZE)
+    {
+      count = BMP_BLOCK_SIZE;
+    }
+    uint8_t *buffer = verify ? fileSector : &bmpImage[offset];
+    UINT bytesRead = 0;
+    status = f_read(&SDFile, buffer, count, &bytesRead);
+    *total += bytesRead;
+    if (status == FR_OK &&
+        (bytesRead != count || (verify && memcmp(buffer, &bmpImage[offset], count) != 0)))
+    {
+      status = FR_DISK_ERR;
+    }
+  }
+
+  FRESULT closeStatus = f_close(&SDFile);
+  return status == FR_OK ? closeStatus : status;
+}
+
+static FRESULT WriteBmp(void)
+{
+  FRESULT status = f_open(&SDFile, "/red.bmp", FA_WRITE | FA_OPEN_EXISTING);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  bmpBytesWritten = 0;
+  for (UINT offset = 0; status == FR_OK && offset < sizeof(bmpImage); offset += BMP_BLOCK_SIZE)
+  {
+    UINT count = sizeof(bmpImage) - offset;
+    if (count > BMP_BLOCK_SIZE)
+    {
+      count = BMP_BLOCK_SIZE;
+    }
+    UINT bytesWritten = 0;
+    status = f_write(&SDFile, &bmpImage[offset], count, &bytesWritten);
+    bmpBytesWritten += bytesWritten;
+    if (status == FR_OK && bytesWritten != count)
+    {
+      status = FR_DISK_ERR;
+    }
+  }
+
+  FRESULT closeStatus = f_close(&SDFile);
+  return status == FR_OK ? closeStatus : status;
+}
+
+static FRESULT DrawBmpSquare(void)
+{
+  FRESULT status = f_mount(&SDFatFS, SDPath, 1);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+  status = ReadBmp(0);
+  if (status != FR_OK)
+  {
+    return status;
+  }
+
+  if (ReadLe16(bmpImage) != 0x4D42U || ReadLe32(bmpImage + 2) != sizeof(bmpImage) ||
+      ReadLe32(bmpImage + 10) != BMP_HEADER_SIZE || ReadLe32(bmpImage + 14) != 40U ||
+      ReadLe32(bmpImage + 18) != BMP_WIDTH || ReadLe32(bmpImage + 22) != BMP_HEIGHT ||
+      ReadLe16(bmpImage + 26) != 1U || ReadLe16(bmpImage + 28) != 24U ||
+      ReadLe32(bmpImage + 30) != 0U)
+  {
+    return FR_INVALID_PARAMETER;
+  }
+
+  for (UINT y = 30; y < 70U; y++)
+  {
+    UINT row = BMP_HEADER_SIZE + (BMP_HEIGHT - 1U - y) * BMP_ROW_SIZE;
+    for (UINT x = 30; x < 70U; x++)
+    {
+      UINT pixel = row + x * 3U;
+      bmpImage[pixel] = 238U;      /* Blue */
+      bmpImage[pixel + 1U] = 130U; /* Green */
+      bmpImage[pixel + 2U] = 238U; /* Red */
+    }
+  }
+
+  status = WriteBmp();
+  return status == FR_OK ? ReadBmp(1) : status;
+}
+
 static void WriteAndVerifySector(uint32_t lba)
 {
   static uint8_t readBack[512];
@@ -315,6 +454,14 @@ Error_Handler();
       {
         testFileStatus = ReadRootFile(dst, "TESTFILETXT", &testFile);
       }
+    }
+    else if (runTask53)
+    {
+      result = ReadTestText();
+    }
+    else if (runTask55)
+    {
+      result = DrawBmpSquare();
     }
     else
     {
