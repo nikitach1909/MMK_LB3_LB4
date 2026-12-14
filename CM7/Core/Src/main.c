@@ -103,6 +103,7 @@ static void MX_GPIO_Init(void);
 static void MX_SDMMC1_SD_Init(void);
 /* USER CODE BEGIN PFP */
 //Меня зовут Виталя и реальный кекс
+//И я любую чику разведу на кекс
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
